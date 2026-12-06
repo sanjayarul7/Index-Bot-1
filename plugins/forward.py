@@ -2,10 +2,12 @@ import asyncio
 import html
 import logging
 import os
+import struct
 import time
 from dataclasses import dataclass, field
 
 from pyrogram import Client, enums, filters
+from pyrogram import errors as pyro_errors
 from pyrogram.errors import (
     ChannelPrivate,
     ChatAdminRequired,
@@ -26,8 +28,22 @@ BATCH_SIZE = 50
 CAPTION_LIMIT = 1000
 FLOOD_RETRIES = 5
 FETCH_RETRIES = 5
+RETRY_QUEUE_MAX = 5000
 BROKEN_LOG_PATH = os.path.join("logs", "broken_files.log")
+FAILED_LOG_PATH = os.path.join("logs", "failed_files.log")
 
+
+def _error_types(*names: str) -> tuple:
+    """Pyrogram exception classes by name; names missing in this version are skipped."""
+    found = []
+    for name in names:
+        cls = getattr(pyro_errors, name, None)
+        if isinstance(cls, type):
+            found.append(cls)
+    return tuple(found)
+
+
+# the bot cannot post to this channel any more -> drop the channel
 CHANNEL_ERRORS = (
     ChatWriteForbidden,
     ChatAdminRequired,
@@ -35,14 +51,33 @@ CHANNEL_ERRORS = (
     UserBannedInChannel,
 )
 
-INVALID_FILE_MARKERS = (
-    "file_id",
-    "file reference",
-    "media_invalid",
-    "file_reference_expired",
-    "input_user_deactivated",
-    "peer_id_invalid",
-)
+# the stored file id itself is unusable -> log and skip, never retry
+BROKEN_FILE_ERRORS = _error_types(
+    "FileIdInvalid",
+    "FileReferenceEmpty",
+    "FileReferenceExpired",
+    "FileReferenceInvalid",
+    "MediaEmpty",
+    "MediaInvalid",
+) + (ValueError, struct.error)           # malformed id rejected while decoding it locally
+
+# Telegram or the network hiccuped -> try this file again later
+TRANSIENT_ERRORS = _error_types(
+    "InternalServerError",
+    "ServiceUnavailable",
+    "Timeout",
+) + (asyncio.TimeoutError, ConnectionError, OSError)
+
+
+def _classify_exception(exc: BaseException) -> str:
+    """'broken' | 'transient' | 'other', decided by exception type, never by message text."""
+    if isinstance(exc, FloodWait):
+        return "transient"
+    if isinstance(exc, BROKEN_FILE_ERRORS):
+        return "broken"
+    if isinstance(exc, TRANSIENT_ERRORS):
+        return "transient"
+    return "other"
 
 
 async def _refresh_runtime_meta():
@@ -101,24 +136,28 @@ def _is_blacklisted(doc: dict, blacklist: list[str]) -> bool:
     return False
 
 
-def _log_broken_file(shard_num: int, doc: dict, reason: str):
+def _append_log(path: str, entry: str):
     try:
-        os.makedirs(os.path.dirname(BROKEN_LOG_PATH), exist_ok=True)
-        entry = (
-            f"shard={shard_num} _id={doc.get('_id')} file_id={doc.get('file_id')} "
-            f"name={doc.get('file_name')!r} reason={reason}\n"
-        )
-        with open(BROKEN_LOG_PATH, "a", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
             f.write(entry)
     except Exception as e:
-        logger.warning(f"Could not write broken file log: {e}")
+        logger.warning(f"Could not write {path}: {e}")
 
 
-def _classify_send_failure(reason: str) -> str:
-    low = (reason or "").lower()
-    if any(m in low for m in INVALID_FILE_MARKERS):
-        return "broken"
-    return "transient"
+def _log_broken_file(shard_num: int, doc: dict, reason: str):
+    _append_log(
+        BROKEN_LOG_PATH,
+        f"shard={shard_num} _id={doc.get('_id')} file_id={doc.get('file_id')} "
+        f"name={doc.get('file_name')!r} reason={reason}\n",
+    )
+
+
+def _log_failed_file(shard_num: int, doc: dict, reason: str):
+    _append_log(
+        FAILED_LOG_PATH,
+        f"shard={shard_num} _id={doc.get('_id')} name={doc.get('file_name')!r} reason={reason}\n",
+    )
 
 
 @dataclass
@@ -135,10 +174,12 @@ class ForwardJob:
     skipped: int = 0
     broken: int = 0
     errors: int = 0
+    failed: int = 0
     total: int = 0
     processed: int = 0
     status: str = "running"
     dropped: list[int] = field(default_factory=list)
+    retry: list = field(default_factory=list)      # [(shard, _id)] files to try once more at the end
     message: Message | None = None
     running: bool = False
     stop: bool = False
@@ -159,10 +200,12 @@ class ForwardJob:
             "skipped": self.skipped,
             "broken": self.broken,
             "errors": self.errors,
+            "failed": self.failed,
             "total": self.total,
             "processed": self.processed,
             "status": state or self.status,
             "dropped": list(self.dropped),
+            "retry": [[s, i] for s, i in self.retry],
         }
 
     @classmethod
@@ -182,10 +225,12 @@ class ForwardJob:
             skipped=int(data.get("skipped", 0)),
             broken=int(data.get("broken", 0)),
             errors=int(data.get("errors", 0)),
+            failed=int(data.get("failed", 0)),
             total=int(data.get("total", 0)),
             processed=int(data.get("processed", 0)),
             status=data.get("status", "stopped"),
             dropped=[int(c) for c in data.get("dropped", [])],
+            retry=[(int(r[0]), r[1]) for r in data.get("retry", [])],
         )
 
 
@@ -234,7 +279,8 @@ async def _fetch_batch(job: ForwardJob) -> list[dict]:
 
 async def _try_send_media(
     client: Client, chat_id: int, file_id: str, caption: str | None
-) -> tuple[bool, str]:
+) -> tuple[str, str]:
+    """Returns (status, detail); status is 'ok', 'broken', 'transient' or 'other'."""
     for attempt in range(FLOOD_RETRIES):
         try:
             await client.send_cached_media(
@@ -243,24 +289,25 @@ async def _try_send_media(
                 caption=caption or "",
                 protect_content=config.PROTECT_CONTENT,
             )
-            return True, ""
+            return "ok", ""
         except FloodWait as fw:
             if attempt == FLOOD_RETRIES - 1:
-                return False, f"FloodWait({fw.value})"
+                return "transient", f"FloodWait({fw.value})"
             await asyncio.sleep(fw.value + 1)
         except CHANNEL_ERRORS:
             raise
         except Exception as e:
-            return False, str(e)
-    return False, "retries_exhausted"
+            return _classify_exception(e), f"{type(e).__name__}: {e}"
+    return "transient", "retries_exhausted"
 
 
-async def _send_doc(client: Client, job: ForwardJob, doc: dict) -> bool:
+async def _send_doc(client: Client, job: ForwardJob, doc: dict, shard: int) -> str:
+    """Returns 'sent', 'broken', 'transient', 'other' or 'no_channels'."""
     file_id = doc.get("file_id")
     if not file_id or not isinstance(file_id, str):
         job.broken += 1
-        _log_broken_file(job.shard, doc, "missing_or_invalid_file_id")
-        return False
+        _log_broken_file(shard, doc, "missing_or_invalid_file_id")
+        return "broken"
 
     raw_name = str(doc.get("file_name") or "file").strip() or "file"
     fallback_caption = f"<b>{html.escape(raw_name)}</b>"
@@ -269,7 +316,8 @@ async def _send_doc(client: Client, job: ForwardJob, doc: dict) -> bool:
         primary_caption = fallback_caption
 
     while job.channels:
-        channel = job.channels[job.turn % len(job.channels)]
+        job.turn %= len(job.channels)
+        channel = job.channels[job.turn]
         now = time.monotonic()
         if job.next_slot > now:
             await asyncio.sleep(job.next_slot - now)
@@ -277,38 +325,39 @@ async def _send_doc(client: Client, job: ForwardJob, doc: dict) -> bool:
         job.next_slot = time.monotonic() + step
 
         try:
-            ok, reason = await _try_send_media(client, channel, file_id, str(primary_caption))
-            if not ok and primary_caption != fallback_caption:
-                ok, reason = await _try_send_media(client, channel, file_id, fallback_caption)
+            status, detail = await _try_send_media(client, channel, file_id, str(primary_caption))
+            if status in ("broken", "other") and primary_caption != fallback_caption:
+                status, detail = await _try_send_media(client, channel, file_id, fallback_caption)
 
             job.turn = (job.turn + 1) % len(job.channels)
 
-            if ok:
+            if status == "ok":
                 job.sent += 1
                 if job.delete_after_send and doc.get("_id") is not None:
-                    deleted = await filedb.delete_by_id(job.shard, doc["_id"])
-                    if deleted:
+                    if await filedb.delete_by_id(shard, doc["_id"]):
                         job.deleted += 1
-                return True
+                return "sent"
 
-            kind = _classify_send_failure(reason)
-            if kind == "broken":
+            if status == "broken":
                 job.broken += 1
-                _log_broken_file(job.shard, doc, reason or "invalid_file_id")
+                _log_broken_file(shard, doc, detail or "invalid_file_id")
+            elif status == "transient":
+                job.errors += 1
+                logger.warning(f"Transient send failure on {channel} for _id={doc.get('_id')}: {detail}")
             else:
                 job.errors += 1
-                logger.warning(f"Transient send failure on {channel} for _id={doc.get('_id')}: {reason}")
-            return False
+                logger.warning(f"Send failure on {channel} for _id={doc.get('_id')}: {detail}")
+            return status
 
         except CHANNEL_ERRORS as ce:
             logger.warning(f"Dropping channel {channel} due to permission/access error: {ce}")
-            job.channels.pop(job.turn % len(job.channels))
+            idx = job.channels.index(channel)       # drop THIS channel, whatever job.turn says
+            job.channels.pop(idx)
             job.dropped.append(channel)
-            if job.channels:
-                job.turn %= len(job.channels)
+            job.turn = idx % len(job.channels) if job.channels else 0   # next channel takes its place
             continue
 
-    return False
+    return "no_channels"
 
 
 def _format_status(job: ForwardJob, final: bool = False) -> str:
@@ -320,6 +369,8 @@ def _format_status(job: ForwardJob, final: bool = False) -> str:
             label = "Completed"
         elif job.status == "channels_failed":
             label = "Stopped (All Channels Failed)"
+        elif job.status == "interrupted":
+            label = "Interrupted (resume with /forward or /dforward)"
         else:
             label = job.status.capitalize()
     else:
@@ -332,6 +383,7 @@ def _format_status(job: ForwardJob, final: bool = False) -> str:
         f"Shard: `{job.shard}` | Progress: `{job.processed}/{job.total}` (`{pct:.1f}%`)",
         f"Sent: `{job.sent}` | Deleted: `{job.deleted}`",
         f"Skipped: `{job.skipped}` | Broken IDs: `{job.broken}` | Errors: `{job.errors}`",
+        f"Retry queue: `{len(job.retry)}` | Failed after retry: `{job.failed}`",
         f"Speed: `{speed:.2f} files/s` | Elapsed: `{fmt_time(elapsed)}`",
     ]
     return "\n".join(lines)
@@ -347,6 +399,28 @@ async def _status_loop(job: ForwardJob):
             await job.message.edit_text(_format_status(job, final=False))
         except Exception:
             pass
+
+
+async def _retry_failed(client: Client, job: ForwardJob):
+    """One more attempt for files that failed with a transient error."""
+    pending, job.retry = list(job.retry), []
+    by_shard: dict[int, list] = {}
+    for shard, doc_id in pending:
+        by_shard.setdefault(int(shard), []).append(doc_id)
+
+    for shard, ids in by_shard.items():
+        docs = await filedb.get_by_ids(shard, ids)      # ids deleted meanwhile simply vanish
+        for doc in docs:
+            if job.stop or not job.channels:
+                job.retry.append((shard, doc["_id"]))   # keep for the next resume
+                continue
+            outcome = await _send_doc(client, job, doc, shard)
+            if outcome == "no_channels":
+                job.retry.append((shard, doc["_id"]))
+            elif outcome in ("transient", "other"):
+                job.failed += 1
+                _log_failed_file(shard, doc, outcome)
+            await _persist_job(job, "running")
 
 
 async def _run_forward(client: Client, job: ForwardJob):
@@ -375,27 +449,40 @@ async def _run_forward(client: Client, job: ForwardJob):
                 if job.stop or not job.channels:
                     break
 
+                if _is_blacklisted(doc, blacklist):
+                    job.skipped += 1
+                    outcome = "skipped"
+                else:
+                    outcome = await _send_doc(client, job, doc, job.shard)
+                    if outcome == "no_channels":
+                        break                      # nothing sent: leave this file for the resume
+                    if outcome == "transient":
+                        if len(job.retry) < RETRY_QUEUE_MAX:
+                            job.retry.append((job.shard, doc["_id"]))
+                        else:
+                            job.failed += 1
+                            _log_failed_file(job.shard, doc, "retry_queue_full")
+
+                # the cursor moves only after this file has a final outcome
                 job.last_id = doc.get("_id")
                 job.processed += 1
 
-                if _is_blacklisted(doc, blacklist):
-                    job.skipped += 1
-                else:
-                    sent_ok = await _send_doc(client, job, doc)
-                    if sent_ok:
-                        await _persist_job(job, "running")
-
-                if job.processed % save_every == 0:
+                if outcome == "sent" or job.processed % save_every == 0:
                     await _persist_job(job, "running")
 
             if not job.channels:
                 job.status = "channels_failed"
                 break
 
+        if job.status == "done" and job.retry and not job.stop and job.channels:
+            await _retry_failed(client, job)
+
         if job.stop:
             job.status = "stopped"
         elif not job.channels and job.status != "done":
             job.status = "channels_failed"
+        elif job.retry and job.status == "done":
+            job.status = "channels_failed" if not job.channels else "stopped"
         elif job.status != "done":
             job.status = "done"
 
@@ -557,4 +644,7 @@ async def forwardstatus_cmd(client: Client, message: Message):
         await message.reply_text("No saved forwarding job found.")
         return
     restored = ForwardJob.from_doc(saved)
+    if restored.status == "running":
+        # nothing is running in this process, so a saved "running" means the bot stopped mid-job
+        restored.status = "interrupted"
     await message.reply_text(_format_status(restored, final=True))
