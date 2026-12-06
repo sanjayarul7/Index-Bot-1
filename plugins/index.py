@@ -18,22 +18,24 @@ logger = logging.getLogger(__name__)
 # Tunables
 # --------------------------------------------------------------------------- #
 CHUNK_SIZE = 200             # Telegram max ids per get_messages call
-FETCH_WORKERS = 3            # fetches in flight (results are still consumed in order)
+FETCH_WORKERS = 1            # start gently: one fetch at a time
 SAVE_BATCH = 500             # docs per Mongo round (1 lookup/shard + 1 insert_many)
 
-START_DELAY = 0.5            # seconds between Telegram call starts (adaptive)
+START_DELAY = 2.0            # seconds between Telegram call starts (adaptive)
 MIN_DELAY = 0.2
-MAX_DELAY = 20.0
+MAX_DELAY = 8.0
 PENALTY_FACTOR = 1.6         # delay x1.6 on every throttle
-RELAX_FACTOR = 0.9           # delay x0.9 after SPEED_UP_AFTER clean calls
-SPEED_UP_AFTER = 8
-SLOW_CALL = 4.0              # a call this slow = Pyrogram slept through a short FloodWait
+RELAX_AFTER = 30.0           # quiet seconds (no throttle) before the delay may shrink
+RELAX_FACTOR = 0.7           # delay x0.7 each RELAX_AFTER quiet seconds
+SPEED_UP_AFTER = 8           # or: 8 clean calls in a row ...
+CLEAN_RELAX_FACTOR = 0.9     # ... delay x0.9
+SLOW_CALL = 4.0              # a call this slow is treated like a throttle
 FETCH_TIMEOUT = 120
 MAX_RETRIES = 5
 
 STATUS_EDIT_INTERVAL = 60    # seconds between status edits
 CHECKPOINT_EVERY = CHUNK_SIZE * 5
-INDEX_JOB_DOC_ID = "index_job"
+FLOOD_LOG_MAX = 500
 
 # --------------------------------------------------------------------------- #
 # State
@@ -62,6 +64,11 @@ class IndexJob:
         self.cancel = asyncio.Event()
         self.finished = asyncio.Event()
         self.pace = None
+        # progress that is safe to resume from: every id up to durable_id is saved
+        self.durable_id = None
+        self.durable_skipped = 0
+        self.durable_ok = True
+        self.flood_log = []                  # (seconds since start, FloodWait value)
 
 
 # --------------------------------------------------------------------------- #
@@ -92,7 +99,7 @@ def _parse_link(token: str):
     raw_peer, msg_id = m.group(1), int(m.group(2))
     if "/c/" in token:
         return int(f"-100{raw_peer}"), msg_id
-    return raw_peer, msg_id      # public username; Pyrogram resolves it itself
+    return raw_peer, msg_id      # public username; resolved to a numeric id before use
 
 
 def _parse_target(message: Message, parts: list[str]):
@@ -105,6 +112,16 @@ def _parse_target(message: Message, parts: list[str]):
     if len(parts) > 1:
         return _parse_link(parts[1])
     return None, None
+
+
+async def _canonical_chat(client: Client, chat_id):
+    """Numeric id for a public username, so one channel always has one checkpoint."""
+    if isinstance(chat_id, str):
+        try:
+            return (await client.get_chat(chat_id)).id
+        except Exception:
+            return chat_id
+    return chat_id
 
 
 def _chunks(start_id: int, end_id: int):
@@ -130,13 +147,20 @@ async def _sleep(cancel: asyncio.Event, seconds: float):
         pass
 
 
+# --------------------------------------------------------------------------- #
+# Checkpoints: one document per channel and mode
+# --------------------------------------------------------------------------- #
+def _ckpt_id(chat_id, mode: str) -> str:
+    return f"index_job:{chat_id}:{mode}"
+
+
 async def _save_checkpoint(job: IndexJob, state: str):
-    if not config.FORWARD_URI:
+    if not config.FORWARD_URI or job.durable_id is None:
         return
     try:
         col = forward_db._collection()
         await col.update_one(
-            {"_id": INDEX_JOB_DOC_ID},
+            {"_id": _ckpt_id(job.chat_id, job.mode)},
             {
                 "$set": {
                     "chat_id": str(job.chat_id),
@@ -144,8 +168,8 @@ async def _save_checkpoint(job: IndexJob, state: str):
                     "end_id": job.end_id,
                     "mode": job.mode,
                     "skip_files": job.skip_files,
-                    "skipped": job.skipped,
-                    "current_id": job.current_id,
+                    "skipped": job.durable_skipped,
+                    "current_id": job.durable_id,
                     "checked": job.checked,
                     "saved": job.saved,
                     "duplicates": job.duplicates,
@@ -166,33 +190,52 @@ async def _load_checkpoint(chat_id, mode: str):
         return None
     try:
         col = forward_db._collection()
-        doc = await col.find_one({"_id": INDEX_JOB_DOC_ID})
+        doc = await col.find_one({"_id": _ckpt_id(chat_id, mode)})
         if not doc or doc.get("status") not in {"running", "cancelled", "failed"}:
-            return None
-        if str(doc.get("chat_id")) != str(chat_id) or doc.get("mode") != mode:
             return None
         return doc
     except Exception:
         return None
 
 
-class _Pace:
-    """One shared pacer for every Telegram call of a job."""
+async def _clear_checkpoint(chat_id, mode: str):
+    if not config.FORWARD_URI:
+        return
+    try:
+        await forward_db._collection().delete_one({"_id": _ckpt_id(chat_id, mode)})
+    except Exception:
+        pass
 
+
+# --------------------------------------------------------------------------- #
+# Pacing: one shared pacer for every Telegram call of a job
+# --------------------------------------------------------------------------- #
+class _Pace:
     def __init__(self, cancel: asyncio.Event):
         self.cancel = cancel
+        now = time.monotonic()
         self.delay = START_DELAY
-        self.next_at = 0.0
+        self.next_at = now + START_DELAY     # first call waits a little after the access probe
         self.blocked_until = 0.0
+        self.quiet_since = now
         self.clean = 0
         self.throttles = 0
+        self.floods = 0
+        self.flood_wait_total = 0.0
         self._lock = asyncio.Lock()
+
+    def _decay(self, now: float):
+        """Time-based recovery: no throttle for RELAX_AFTER seconds -> go faster again."""
+        if self.delay > MIN_DELAY and now - self.quiet_since >= RELAX_AFTER:
+            self.delay = max(MIN_DELAY, self.delay * RELAX_FACTOR)
+            self.quiet_since = now
 
     async def gate(self) -> bool:
         """Wait for a call slot. All workers pause together during a FloodWait."""
         while not self.cancel.is_set():
             async with self._lock:
                 now = time.monotonic()
+                self._decay(now)
                 ready = max(self.next_at, self.blocked_until)
                 if ready <= now:
                     self.next_at = now + self.delay
@@ -204,9 +247,12 @@ class _Pace:
     def throttle(self, waited: float = 0.0):
         self.throttles += 1
         self.clean = 0
+        self.quiet_since = time.monotonic()
         self.delay = min(MAX_DELAY, self.delay * PENALTY_FACTOR + waited * 0.05)
 
     def flood(self, seconds: float):
+        self.floods += 1
+        self.flood_wait_total += seconds
         self.blocked_until = max(self.blocked_until, time.monotonic() + seconds + 1)
         self.throttle(seconds)
 
@@ -217,7 +263,7 @@ class _Pace:
         self.clean += 1
         if self.clean >= SPEED_UP_AFTER:
             self.clean = 0
-            self.delay = max(MIN_DELAY, self.delay * RELAX_FACTOR)
+            self.delay = max(MIN_DELAY, self.delay * CLEAN_RELAX_FACTOR)
 
 
 def _format(job: IndexJob, state: str = "Running") -> str:
@@ -234,12 +280,15 @@ def _format(job: IndexJob, state: str = "Running") -> str:
         f"Skipped (offset): `{job.skipped}/{job.skip_files}` | Errors: `{job.errors}`",
         f"Speed: `{rate:.0f} msg/s` | Elapsed: `{fmt_time(elapsed)}`",
     ]
-    throttles = job.pace.throttles if job.pace else 0
+    pace = job.pace
+    if pace:
+        lines.append(
+            f"FloodWaits: `{pace.floods}` (`{pace.flood_wait_total:.0f}s` total) | "
+            f"Call delay: `{pace.delay:.1f}s`"
+        )
     if state == "Running":
         eta = (job.total - job.checked) / rate if rate > 0 else 0
-        lines.append(f"ETA: `{fmt_time(eta)}` | Throttles: `{throttles}`")
-    else:
-        lines.append(f"Throttles: `{throttles}`")
+        lines.append(f"ETA: `{fmt_time(eta)}`")
     if job.error_msg:
         lines.append(f"Reason: `{job.error_msg}`")
     return "\n".join(lines)
@@ -259,8 +308,14 @@ async def _fetch(client: Client, job: IndexJob, ids: list[int], pace: _Pace):
                 client.get_messages(job.chat_id, ids), timeout=FETCH_TIMEOUT
             )
         except FloodWait as e:
-            logger.warning(f"FloodWait {e.value}s (delay now {pace.delay:.2f}s)")
             pace.flood(e.value)          # gate() makes every worker wait
+            since = int(time.time() - job.started_at)
+            if len(job.flood_log) < FLOOD_LOG_MAX:
+                job.flood_log.append((since, int(e.value)))
+            logger.warning(
+                f"FLOODWAIT t=+{since}s value={e.value}s delay={pace.delay:.2f}s "
+                f"total_floods={pace.floods}"
+            )
             continue
         except Exception as e:
             errors += 1
@@ -280,20 +335,22 @@ async def _produce(client: Client, job: IndexJob, pace: _Pace, save_q: asyncio.Q
     buffer: list[dict] = []
     last_ckpt_checked = 0
 
+    async def flush(checkpoint: bool):
+        nonlocal buffer
+        await save_q.put((buffer, job.current_id, job.skipped, checkpoint))
+        buffer = []
+
     async def drain_one():
-        nonlocal buffer, last_ckpt_checked
+        nonlocal last_ckpt_checked
         ids, task = pending.popleft()
         msgs = await task
         job.checked += len(ids)
         job.current_id = ids[-1]
 
-        if job.checked - last_ckpt_checked >= CHECKPOINT_EVERY:
-            last_ckpt_checked = job.checked
-            await _save_checkpoint(job, "running")
-
         if msgs is None:
             if not job.cancel.is_set():
                 job.errors += len(ids)
+                job.durable_ok = False       # never let a resume jump over a failed chunk
             return
 
         for m in msgs:
@@ -313,9 +370,11 @@ async def _produce(client: Client, job: IndexJob, pace: _Pace, save_q: asyncio.Q
                 continue
             buffer.append(doc)
 
-        if len(buffer) >= SAVE_BATCH:
-            await save_q.put(buffer)
-            buffer = []
+        if job.checked - last_ckpt_checked >= CHECKPOINT_EVERY:
+            last_ckpt_checked = job.checked
+            await flush(checkpoint=True)
+        elif len(buffer) >= SAVE_BATCH:
+            await flush(checkpoint=False)
 
     try:
         for ids in _chunks(job.start_id, job.end_id):
@@ -329,7 +388,7 @@ async def _produce(client: Client, job: IndexJob, pace: _Pace, save_q: asyncio.Q
             await drain_one()
 
         if buffer and not job.cancel.is_set():
-            await save_q.put(buffer)
+            await flush(checkpoint=False)
     finally:
         for _, task in pending:
             task.cancel()
@@ -338,9 +397,10 @@ async def _produce(client: Client, job: IndexJob, pace: _Pace, save_q: asyncio.Q
 
 async def _saver(job: IndexJob, save_q: asyncio.Queue):
     while True:
-        docs = await save_q.get()
-        if docs is None:
+        item = await save_q.get()
+        if item is None:
             return
+        docs, done_id, skipped, checkpoint = item
         if job.cancel.is_set():
             continue                            # drain quickly after /cancel
         try:
@@ -351,6 +411,13 @@ async def _saver(job: IndexJob, save_q: asyncio.Queue):
         job.saved += saved
         job.duplicates += dup
         job.errors += err
+        if err:
+            job.durable_ok = False              # some docs were not stored: stop advancing progress
+        if job.durable_ok:
+            job.durable_id = done_id
+            job.durable_skipped = skipped
+            if checkpoint:
+                await _save_checkpoint(job, "running")
 
 
 async def _status_loop(job: IndexJob, status_msg: Message):
@@ -400,7 +467,9 @@ async def _run_job(client: Client, job: IndexJob, status_msg: Message):
     else:
         state = "Completed"
 
-    await _save_checkpoint(job, state.lower())
+    # if any chunk or batch was not stored, never mark the job completed: a resume must redo it
+    ckpt_state = state.lower() if (job.durable_ok or state != "Completed") else "failed"
+    await _save_checkpoint(job, ckpt_state)
 
     try:
         await status_msg.edit_text(_format(job, state))
@@ -416,9 +485,10 @@ async def _launch(client: Client, message: Message, job: IndexJob, resumed: bool
     try:
         await client.get_messages(job.chat_id, max(job.start_id, job.end_id))
         prefix = "Resuming" if resumed else "Starting"
+        extra = "\n(add `fresh` to the command to ignore saved progress)" if resumed else ""
         status_msg = await message.reply_text(
             f"{prefix} `{job.mode}` indexing on `{job.chat_id}` "
-            f"(`{job.start_id}` -> `{job.end_id}`, `{job.total}` ids)..."
+            f"(`{job.start_id}` -> `{job.end_id}`, `{job.total}` ids)...{extra}"
         )
     except Exception as e:
         temp.INDEXING = False
@@ -437,17 +507,22 @@ async def index_cmd(client: Client, message: Message):
     if not _is_private_admin(message):
         return
     parts = (message.text or "").strip().split()
+    fresh = any(p.lower() == "fresh" for p in parts[1:])
     chat_id, top_id = _parse_target(message, parts)
     if not chat_id or not top_id:
         await message.reply_text(
             "Reply to a forwarded channel message, or pass a message link:\n"
             "`/index https://t.me/c/1234567890/50000`\n"
+            "Add `fresh` to ignore saved progress.\n"
             "(bots cannot look up the latest message by chat ID alone)"
         )
         return
 
-    ckpt = await _load_checkpoint(chat_id, "top_to_bottom")
-    if ckpt and int(ckpt.get("current_id", 1)) > 1:
+    chat_id = await _canonical_chat(client, chat_id)
+    if fresh:
+        await _clear_checkpoint(chat_id, "top_to_bottom")
+    ckpt = None if fresh else await _load_checkpoint(chat_id, "top_to_bottom")
+    if ckpt and ckpt.get("current_id") is not None and int(ckpt["current_id"]) > 1:
         start_id = max(1, int(ckpt["current_id"]) - 1)
         await _launch(client, message, IndexJob(chat_id, start_id, 1, "top_to_bottom"), resumed=True)
         return
@@ -461,8 +536,9 @@ async def aindex_cmd(client: Client, message: Message):
     if not _is_private_admin(message):
         return
     parts = (message.text or "").strip().split()
-    usage = "Usage: `/aindex <chat_id> <skip> <end_id>`"
-    if len(parts) != 4:
+    usage = "Usage: `/aindex <chat_id> <skip> <end_id> [fresh]`"
+    fresh = len(parts) == 5 and parts[4].lower() == "fresh"
+    if len(parts) not in (4, 5) or (len(parts) == 5 and not fresh):
         await message.reply_text(usage)
         return
     try:
@@ -474,8 +550,10 @@ async def aindex_cmd(client: Client, message: Message):
         await message.reply_text(usage)
         return
 
-    ckpt = await _load_checkpoint(chat_id, "range")
-    if ckpt and int(ckpt.get("current_id", 0)) < end_id:
+    if fresh:
+        await _clear_checkpoint(chat_id, "range")
+    ckpt = None if fresh else await _load_checkpoint(chat_id, "range")
+    if ckpt and ckpt.get("current_id") is not None and int(ckpt["current_id"]) < end_id:
         start_id = min(end_id, int(ckpt["current_id"]) + 1)
         rem_skip = max(0, int(ckpt.get("skip_files", 0)) - int(ckpt.get("skipped", 0)))
         await _launch(
