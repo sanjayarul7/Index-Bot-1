@@ -21,6 +21,18 @@ DUPLICATE = 0
 ERROR = 2
 
 RECONNECT_DELAY = 30
+
+# --------------------------------------------------------------------------- #
+# Stored document shape (v2)
+#   _id        packed file id (this IS the unique key, no separate file_id field)
+#   file_name  "[📁 3.22 GB] cleaned name"   (size prefix is skipped by search)
+#   file_size  bytes
+#   caption    html or None
+#   created_at datetime
+# --------------------------------------------------------------------------- #
+SIZE_IN_NAME = True      # put "[📁 size]" in front of file_name
+SEARCH_CAPTION = True    # also match search words against the caption
+
 _URL_RE = re.compile(
     r"(?:https?://|t\.me/|telegram\.me/|telegram\.dog/|www\.)\S+",
     re.IGNORECASE,
@@ -29,7 +41,27 @@ _NAME_CLEAN = re.compile(r"[\[\]\(\)\{\}@_\-\.\+~`!#$%^&*=|\\/;:<>?\"']+")
 _WORD_SPLIT = re.compile(r"[\s\[\]\(\)\{\}@_\-\.\+~`!#$%^&*=|\\/;:<>?\"']+")
 
 
+def format_size(size_bytes) -> str:
+    size = float(max(0, int(size_bytes or 0)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(size)} {unit}"
+            return f"{size:.2f} {unit}"
+        size /= 1024.0
+    return "0 B"
+
+
+def clean_name(text: str) -> str:
+    """Remove URLs and symbols (brackets included), collapse spaces."""
+    if not text:
+        return ""
+    no_urls = _URL_RE.sub(" ", str(text))
+    return " ".join(_NAME_CLEAN.sub(" ", no_urls).split()).strip()
+
+
 def clean_name_and_words(text: str) -> tuple[str, list[str]]:
+    """Cleaned text plus lowercase unique words (used for search queries)."""
     if not text:
         return "", []
     no_urls = _URL_RE.sub(" ", str(text))
@@ -38,7 +70,7 @@ def clean_name_and_words(text: str) -> tuple[str, list[str]]:
     seen = set()
     for w in _WORD_SPLIT.split(no_urls.lower()):
         w = w.strip()
-        if len(w) >= 1 and w not in seen:
+        if w and w not in seen:
             seen.add(w)
             words.append(w)
     return cleaned, words
@@ -65,18 +97,26 @@ def build_doc(media):
     if not raw_name and caption_text:
         raw_name = caption_text.strip().split("\n")[0][:200]
 
-    file_name, name_words = clean_name_and_words(raw_name)
-    _, caption_words = clean_name_and_words(caption_text)
-    words = list(dict.fromkeys(name_words + caption_words))
+    size = int(getattr(media, "file_size", 0) or 0)
+    name = clean_name(raw_name)
+    if SIZE_IN_NAME:
+        # cleaned first, then prefixed, so the prefix keeps its "[", "]" and "."
+        name = f"[📁 {format_size(size)}] {name}".rstrip()
 
     return {
-        "file_id": file_id,
-        "file_name": file_name,
-        "words": words,
-        "file_size": getattr(media, "file_size", 0) or 0,
+        "_id": file_id,
+        "file_name": name,
+        "file_size": size,
         "caption": caption_html,
         "created_at": datetime.now(),
     }
+
+
+def _alias(doc):
+    """Give new-style docs a `file_id` key so other plugins keep working."""
+    if doc is not None and "file_id" not in doc and "_id" in doc:
+        doc["file_id"] = doc["_id"]
+    return doc
 
 
 class Shard:
@@ -144,9 +184,8 @@ class FileDB:
             return
 
         try:
-            await shard.col.create_index("file_id", unique=True)
+            # _id (= file_id) is unique by itself; only the search sort needs an index
             await shard.col.create_index([("created_at", DESCENDING)])
-            await shard.col.create_index("words")
         except Exception as e:
             logger.warning(f"File DB {shard.number}: index creation skipped: {e}")
 
@@ -201,7 +240,7 @@ class FileDB:
         if doc is None:
             logger.warning("Media without a usable file_id skipped")
             return False, ERROR
-        file_id = doc["file_id"]
+        file_id = doc["_id"]
 
         if file_id in self._inflight:
             return False, DUPLICATE
@@ -256,14 +295,14 @@ class FileDB:
                 logger.error("Both file databases are offline, cannot save batch")
                 return 0, 0, len(docs)
 
-            unique = {d["file_id"]: d for d in docs}
+            unique = {d["_id"]: d for d in docs}
             dup = len(docs) - len(unique)
             ids = list(unique)
 
             async def known(shard):
                 try:
-                    cursor = shard.col.find({"file_id": {"$in": ids}}, {"file_id": 1, "_id": 0})
-                    return {x["file_id"] async for x in cursor}
+                    cursor = shard.col.find({"_id": {"$in": ids}}, {"_id": 1})
+                    return {x["_id"] async for x in cursor}
                 except Exception as e:
                     logger.warning(f"File DB {shard.number}: duplicate lookup failed: {e}")
                     return set()
@@ -283,8 +322,7 @@ class FileDB:
                 except BulkWriteError as e:
                     errs = e.details.get("writeErrors", [])
                     saved += int(e.details.get("nInserted", 0))
-                    dup_errs = [x for x in errs if x.get("code") == 11000]
-                    dup += len(dup_errs)
+                    dup += sum(1 for x in errs if x.get("code") == 11000)
                     if any(x.get("code") == 8000 for x in errs):
                         logger.warning(f"File DB {shard.number} full, rolling over to next shard")
                         shard.full = True
@@ -304,27 +342,30 @@ class FileDB:
     @staticmethod
     async def _exists(shard: Shard, file_id: str) -> bool:
         try:
-            return await shard.col.find_one({"file_id": file_id}, {"_id": 1}) is not None
+            return await shard.col.find_one({"_id": file_id}, {"_id": 1}) is not None
         except Exception:
             return False
 
+    # ------------------------------------------------------------------ #
+    # Search
+    # ------------------------------------------------------------------ #
     @staticmethod
     def _build_filter(query: str):
+        """Every query word must appear in the name (after the "[📁 size]" prefix) or caption."""
         _, words = clean_name_and_words(query)
         if not words:
             return None
-        return {
-            "$and": [
-                {
-                    "$or": [
-                        {"words": {"$regex": f"^{re.escape(w)}$", "$options": "i"}},
-                        {"file_name": {"$regex": re.escape(w), "$options": "i"}},
-                        {"caption": {"$regex": re.escape(w), "$options": "i"}},
-                    ]
-                }
-                for w in words
-            ]
-        }
+        conds = []
+        for w in words:
+            pat = re.escape(w)
+            # names never contain brackets (cleaned), so the single "]" ends the size prefix;
+            # requiring the word AFTER it makes "1.4gb", "gb", "3" etc. ignore the prefix
+            name_pat = rf"\].*{pat}" if SIZE_IN_NAME else pat
+            ors = [{"file_name": {"$regex": name_pat, "$options": "i"}}]
+            if SEARCH_CAPTION:
+                ors.append({"caption": {"$regex": pat, "$options": "i"}})
+            conds.append({"$or": ors} if len(ors) > 1 else ors[0])
+        return {"$and": conds}
 
     async def search_files(self, query: str, offset: int = 0, limit: int = 10):
         if not self._ready:
@@ -340,7 +381,7 @@ class FileDB:
 
         async def one(shard):
             try:
-                cursor = shard.col.find(flt, {"_id": 0}).sort("created_at", -1).limit(need)
+                cursor = shard.col.find(flt).sort("created_at", -1).limit(need)
                 docs = await cursor.to_list(length=need)
                 count = await shard.col.count_documents(flt, limit=max_results)
                 return docs, count
@@ -352,22 +393,33 @@ class FileDB:
         merged = [d for docs, _ in results for d in docs]
         merged.sort(key=lambda d: d.get("created_at") or datetime.min, reverse=True)
         total = min(sum(c for _, c in results), max_results)
-        return merged[offset:offset + limit], total
+        return [_alias(d) for d in merged[offset:offset + limit]], total
 
     async def get_file(self, file_id: str):
+        """Exact, index-backed lookup by _id."""
         online = [s for s in self.shards if s.online]
 
         async def one(shard):
             try:
-                return await shard.col.find_one({"file_id": file_id}, {"_id": 0})
+                return await shard.col.find_one({"_id": file_id})
             except Exception:
                 return None
 
         for doc in await asyncio.gather(*(one(s) for s in online)):
             if doc:
-                return doc
+                return _alias(doc)
         return None
 
+    async def get_by_ids(self, shard_number: int, ids: list):
+        shard = next((s for s in self.shards if s.number == shard_number), None)
+        if not shard or not shard.online or not ids:
+            return []
+        docs = await shard.col.find({"_id": {"$in": list(ids)}}).to_list(length=len(ids))
+        return [_alias(d) for d in docs]
+
+    # ------------------------------------------------------------------ #
+    # Forwarding helpers
+    # ------------------------------------------------------------------ #
     async def skip_cursor(self, skip: int):
         """Return (shard_number, last_skipped__id). next_batch() then reads _id > last_skipped__id."""
         if not self._ready:
@@ -413,7 +465,7 @@ class FileDB:
             return []
         query = {"_id": {"$gt": last_id}} if last_id is not None else {}
         cursor = shard.col.find(query).sort("_id", ASCENDING).limit(batch_size)
-        return await cursor.to_list(length=batch_size)
+        return [_alias(d) for d in await cursor.to_list(length=batch_size)]
 
     async def delete_by_id(self, shard_number: int, doc_id) -> bool:
         shard = next((s for s in self.shards if s.number == shard_number), None)
