@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 
@@ -5,10 +6,21 @@ from pyrogram import Client, enums, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import config
-from database.ia_filterdb import filedb
+from database.ia_filterdb import SIZE_IN_NAME, filedb
 from utils import get_size, temp
 
 logger = logging.getLogger(__name__)
+
+CALLBACK_MAX_BYTES = 64
+_bg_tasks = set()                       # keeps delete timers alive until they finish
+
+
+async def _delete_later(message, seconds: int):
+    await asyncio.sleep(seconds)
+    try:
+        await message.delete()
+    except Exception:
+        pass                            # already deleted, or too old
 
 
 def _is_private_admin_user(user) -> bool:
@@ -24,24 +36,38 @@ def _is_private_admin(message: Message) -> bool:
     return _is_private_admin_user(message.from_user)
 
 
+def _cb_query(query: str, limit_bytes: int = 45) -> str:
+    """Trim by bytes (not characters) so non-ASCII queries still fit Telegram's 64-byte limit."""
+    return query.encode("utf-8")[:limit_bytes].decode("utf-8", "ignore")
+
+
+def _doc_file_id(doc: dict) -> str:
+    return str(doc.get("file_id") or doc.get("_id") or "")
+
+
 def _build_markup(query: str, files: list[dict], total: int, offset: int, limit: int):
     rows = []
 
     for idx, doc in enumerate(files, start=offset):
-        fid = str(doc.get("file_id") or "")
-        if not fid:
+        fid = _doc_file_id(doc)
+        data = f"getfile:{fid}"
+        if not fid or len(data.encode("utf-8")) > CALLBACK_MAX_BYTES:
             continue
-        short_id = fid[-48:]
-        label = f"{idx + 1}. {str(doc.get('file_name') or 'File')[:42]} [{get_size(doc.get('file_size') or 0)}]"
-        rows.append([InlineKeyboardButton(label, callback_data=f"getfile:{short_id}")])
+        name = str(doc.get("file_name") or "File")
+        if SIZE_IN_NAME:
+            label = f"{idx + 1}. {name[:52]}"            # the size is already in the name
+        else:
+            label = f"{idx + 1}. {name[:42]} [{get_size(doc.get('file_size') or 0)}]"
+        rows.append([InlineKeyboardButton(label, callback_data=data)])
 
     nav = []
+    q = _cb_query(query)
     if offset > 0:
         prev_offset = max(0, offset - limit)
-        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"srch:{prev_offset}:{query[:45]}"))
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"srch:{prev_offset}:{q}"))
     if offset + len(files) < total:
         next_offset = offset + limit
-        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"srch:{next_offset}:{query[:45]}"))
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"srch:{next_offset}:{q}"))
     if nav:
         rows.append(nav)
 
@@ -49,18 +75,13 @@ def _build_markup(query: str, files: list[dict], total: int, offset: int, limit:
 
 
 def _format_results(query: str, files: list[dict], total: int, offset: int) -> str:
+    """Header only: the files themselves are the buttons under the message."""
     start_num = offset + 1 if files else 0
     end_num = offset + len(files)
-    lines = [
-        f"<b>Search:</b> <code>{html.escape(query)}</code>",
-        f"<b>Showing:</b> <code>{start_num}-{end_num}</code> of <code>{total}</code>",
-        "",
-    ]
-    for idx, doc in enumerate(files, start=offset + 1):
-        name = html.escape(str(doc.get("file_name") or "Untitled"))
-        size = get_size(doc.get("file_size") or 0)
-        lines.append(f"{idx}. <b>{name}</b> — <code>{size}</code>")
-    return "\n".join(lines)
+    return (
+        f"<b>Search:</b> <code>{html.escape(query)}</code>\n"
+        f"<b>Showing:</b> <code>{start_num}-{end_num}</code> of <code>{total}</code>"
+    )
 
 
 @Client.on_message(filters.command("search") & filters.private)
@@ -100,25 +121,28 @@ async def search_page_cb(client: Client, callback_query: CallbackQuery):
         await callback_query.answer("Unauthorized.", show_alert=True)
         return
 
-    await callback_query.answer()
     parts = (callback_query.data or "").split(":", 2)
     if len(parts) < 3:
+        await callback_query.answer()
         return
 
     try:
         offset = max(0, int(parts[1]))
     except ValueError:
+        await callback_query.answer()
         return
     query = parts[2].strip()
     if not query:
+        await callback_query.answer()
         return
 
     limit = max(1, int(config.RESULTS_PER_PAGE))
     files, total = await filedb.search_files(query, offset=offset, limit=limit)
     if not files:
-        await callback_query.answer("No more files on this page.", show_alert=False)
+        await callback_query.answer("No more files on this page.")
         return
 
+    await callback_query.answer()                    # a callback can only be answered once
     text = _format_results(query, files, total, offset=offset)
     markup = _build_markup(query, files, total, offset=offset, limit=limit)
     try:
@@ -137,33 +161,21 @@ async def get_file_cb(client: Client, callback_query: CallbackQuery):
         await callback_query.answer("Unauthorized.", show_alert=True)
         return
 
-    suffix = (callback_query.data or "").split(":", 1)[1].strip()
-    if not suffix:
+    file_id = (callback_query.data or "").split(":", 1)[1].strip()
+    if not file_id:
         await callback_query.answer("Invalid file reference.", show_alert=True)
         return
 
-    doc = None
-    for shard in filedb.shards:
-        if not shard.online:
-            continue
-        try:
-            doc = await shard.col.find_one(
-                {"file_id": {"$regex": f"{suffix}$"}},
-                {"_id": 0},
-            )
-            if doc:
-                break
-        except Exception:
-            continue
-
+    doc = await filedb.get_file(file_id)             # exact _id lookup, uses the primary index
     if not doc or not doc.get("file_id"):
         await callback_query.answer("File not found in database.", show_alert=True)
         return
 
     await callback_query.answer("Sending file...")
-    caption = doc.get("caption") or f"<b>{html.escape(str(doc.get('file_name') or 'File'))}</b>"
+    name = str(doc.get("file_name") or "File")[:900]
+    caption = f"<blockquote>{html.escape(name)}</blockquote>"      # the file's own caption is not used
     try:
-        await client.send_cached_media(
+        sent = await client.send_cached_media(
             chat_id=callback_query.message.chat.id,
             file_id=doc["file_id"],
             caption=caption,
@@ -173,3 +185,10 @@ async def get_file_cb(client: Client, callback_query: CallbackQuery):
     except Exception as e:
         logger.warning(f"Failed sending cached file: {e}")
         await callback_query.message.reply_text(f"Failed to send file: `{e}`")
+        return
+
+    delay = int(getattr(config, "AUTO_DELETE_SECONDS", 0) or 0)
+    if delay > 0 and sent is not None:
+        task = asyncio.create_task(_delete_later(sent, delay))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
