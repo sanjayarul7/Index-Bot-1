@@ -41,17 +41,13 @@ def _cb_query(query: str, limit_bytes: int = 45) -> str:
     return query.encode("utf-8")[:limit_bytes].decode("utf-8", "ignore")
 
 
-def _doc_file_id(doc: dict) -> str:
-    return str(doc.get("file_id") or doc.get("_id") or "")
-
-
 def _build_markup(query: str, files: list[dict], total: int, offset: int, limit: int):
     rows = []
 
     for idx, doc in enumerate(files, start=offset):
-        fid = _doc_file_id(doc)
-        data = f"getfile:{fid}"
-        if not fid or len(data.encode("utf-8")) > CALLBACK_MAX_BYTES:
+        sid = str(doc.get("short_id") or "")
+        data = f"getfile:{sid}"
+        if not sid or len(data.encode("utf-8")) > CALLBACK_MAX_BYTES:
             continue
         name = str(doc.get("file_name") or "File")
         if SIZE_IN_NAME:
@@ -161,12 +157,12 @@ async def get_file_cb(client: Client, callback_query: CallbackQuery):
         await callback_query.answer("Unauthorized.", show_alert=True)
         return
 
-    file_id = (callback_query.data or "").split(":", 1)[1].strip()
-    if not file_id:
+    short_id = (callback_query.data or "").split(":", 1)[1].strip()
+    if not short_id:
         await callback_query.answer("Invalid file reference.", show_alert=True)
         return
 
-    doc = await filedb.get_file(file_id)             # exact _id lookup, uses the primary index
+    doc = await filedb.get_file(short_id)             # exact short_id lookup
     if not doc or not doc.get("file_id"):
         await callback_query.answer("File not found in database.", show_alert=True)
         return
