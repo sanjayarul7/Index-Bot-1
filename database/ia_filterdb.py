@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import logging
 import re
 import time
@@ -25,6 +26,7 @@ RECONNECT_DELAY = 30
 # --------------------------------------------------------------------------- #
 # Stored document shape (v2)
 #   _id        packed file id (this IS the unique key, no separate file_id field)
+#   short_id   16-char sha1 prefix of _id, used as the callback lookup key
 #   file_name  "[📁 3.22 GB] cleaned name"   (size prefix is skipped by search)
 #   file_size  bytes
 #   caption    html or None
@@ -103,8 +105,11 @@ def build_doc(media):
         # cleaned first, then prefixed, so the prefix keeps its "[", "]" and "."
         name = f"[📁 {format_size(size)}] {name}".rstrip()
 
+    short_id = hashlib.sha1(file_id.encode("utf-8")).hexdigest()[:16]
+
     return {
         "_id": file_id,
+        "short_id": short_id,
         "file_name": name,
         "file_size": size,
         "caption": caption_html,
@@ -186,6 +191,7 @@ class FileDB:
         try:
             # _id (= file_id) is unique by itself; only the search sort needs an index
             await shard.col.create_index([("created_at", DESCENDING)])
+            await shard.col.create_index("short_id")
         except Exception as e:
             logger.warning(f"File DB {shard.number}: index creation skipped: {e}")
 
@@ -395,13 +401,13 @@ class FileDB:
         total = min(sum(c for _, c in results), max_results)
         return [_alias(d) for d in merged[offset:offset + limit]], total
 
-    async def get_file(self, file_id: str):
-        """Exact, index-backed lookup by _id."""
+    async def get_file(self, short_id: str):
+        """Exact, index-backed lookup by short_id."""
         online = [s for s in self.shards if s.online]
 
         async def one(shard):
             try:
-                return await shard.col.find_one({"_id": file_id})
+                return await shard.col.find_one({"short_id": short_id})
             except Exception:
                 return None
 
