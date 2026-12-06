@@ -1,6 +1,6 @@
 kurigram==2.2.25
 tgcrypto==1.2.5
-motor
-pymongo
-dnspython
-python-dotenv
+motor==3.7.1
+pymongo==4.13.2
+dnspython==2.7.0
+python-dotenv==1.0.1
